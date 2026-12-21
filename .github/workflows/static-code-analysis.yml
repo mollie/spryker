@@ -3,11 +3,17 @@ name: Static Code Analysis
 on:
   push:
     branches:
-      - main  # Change this to your main branch name
+      - main
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   ci:
+    name: "Module code analysis"
     runs-on: ubuntu-latest
 
     steps:
@@ -23,6 +29,12 @@ jobs:
       -   name: Build and run containers
           run: |
             docker-compose -f docker-compose.yml up php --detach --wait --wait-timeout 30
+          working-directory: ./
+
+      -   name: Composer validate
+
+          run: |
+            docker-compose exec php composer validate --no-check-lock --no-interaction
           working-directory: ./
 
       -   name: Installing composer dependencies
@@ -45,8 +57,121 @@ jobs:
             docker-compose exec php  vendor/bin/phpmd src/Mollie/ text phpmd-standalone-ruleset.xml --minimumpriority 4
           working-directory: ./
 
-
       -   name: Stop and remove containers
+          if: always()
           run: |
             docker-compose -f docker-compose.yml down
           working-directory: ./
+
+  spryker-validation:
+    # Spryker console validations (propel / transfer) need a full Spryker project,
+    # so the module is installed into the B2C demo shop, like in codeception-tests.yml.
+    name: "Spryker propel & transfer validation"
+    runs-on: ubuntu-latest
+    env:
+      APPLICATION_ENV: ci.mysql
+      APPLICATION_STORE: DE
+      PROJECT: suite
+      SPRYKER_CURRENT_REGION: EU
+      COMPOSER_IGNORE_CHROMEDRIVER: 1
+
+    steps:
+      -   name: Checkout module code
+          uses: actions/checkout@v4
+          with:
+            path: module-code
+
+      -   name: Checkout Spryker B2C Demo Shop
+          uses: actions/checkout@v4
+          with:
+            repository: spryker-shop/b2c-demo-shop
+            ref: master
+            path: spryker-project
+
+      -   name: Setup PHP
+          uses: shivammathur/setup-php@v2
+          with:
+            php-version: '8.3'
+            extensions: mbstring, intl, pdo_mysql, pdo_pgsql, redis, bcmath, gmp, json, xml, zip, curl
+            coverage: none
+            tools: composer:v2
+
+      -   name: Get Composer cache directory
+          id: composer-cache
+          run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+      -   name: Cache Composer dependencies
+          uses: actions/cache@v4
+          with:
+            path: ${{ steps.composer-cache.outputs.dir }}
+            key: ${{ runner.os }}-composer-spryker-validation-${{ hashFiles('module-code/composer.json') }}
+            restore-keys: ${{ runner.os }}-composer-
+
+      -   name: Install Spryker dependencies
+          working-directory: spryker-project
+          run: |
+            rm -f composer.lock
+            composer install \
+              --no-interaction \
+              --prefer-dist \
+              --optimize-autoloader \
+              --ignore-platform-req=ext-grpc \
+              --ignore-platform-req=ext-protobuf \
+              --no-scripts
+          env:
+            COMPOSER_MEMORY_LIMIT: -1
+
+      -   name: Link module into Spryker project
+          working-directory: spryker-project
+          run: |
+            FULL_NAME=$(jq -r '.name' ../module-code/composer.json)
+            rm -rf "vendor/$FULL_NAME"
+            composer config repositories.local-module path ../module-code
+            composer require "$FULL_NAME" --no-interaction --no-scripts \
+              --ignore-platform-req=ext-grpc \
+              --ignore-platform-req=ext-protobuf
+          env:
+            COMPOSER_MEMORY_LIMIT: -1
+
+      -   name: Generate transfer objects
+          working-directory: spryker-project
+          run: vendor/bin/console transfer:generate
+
+      -   name: Generate transfer databuilder objects
+          working-directory: spryker-project
+          run: vendor/bin/console transfer:databuilder:generate
+
+      -   name: Propel install
+          working-directory: spryker-project
+          run: |
+            vendor/bin/console propel:schema:copy
+            vendor/bin/console propel:model:build
+            vendor/bin/console transfer:entity:generate
+
+      -   name: Validate propel files
+          working-directory: spryker-project
+          run: |
+            vendor/bin/console propel:schema:validate
+            vendor/bin/console propel:schema:validate-xml-names
+
+      -   name: Validate transfer files
+          working-directory: spryker-project
+          run: |
+            # transfer:validate covers the whole demo shop; fail only on issues coming
+            # from the Mollie module so unrelated core/demo-shop warnings don't break the build.
+            set +e
+            vendor/bin/console transfer:validate > validation.log 2>&1
+            EXIT_CODE=$?
+            set -e
+            cat validation.log
+
+            if grep -qE '^(Warning|Error): Mollie\.' validation.log; then
+              echo "::error::Transfer validation issues found in the Mollie module:"
+              grep -E '^(Warning|Error): Mollie\.' validation.log
+              exit 1
+            fi
+
+            if [ "$EXIT_CODE" -ne 0 ] && ! grep -qE '^(Warning|Error):' validation.log; then
+              echo "::error::transfer:validate failed unexpectedly (exit code $EXIT_CODE)."
+              exit "$EXIT_CODE"
+            fi
