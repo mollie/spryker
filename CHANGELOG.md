@@ -2,6 +2,17 @@
 
 ---
 
+## [2.0.1] - 2026-12-21
+
+### Fixed
+- The unique index on `spy_mollie_express_checkout_payment_refund` had a name longer than the 63-character database identifier limit and has been shortened. The uniqueness on `express_checkout_uuid` stays the same.
+
+### Upgrading from 2.0.0
+1. Update the package: `composer update mollie/spryker-payment`.
+2. Run `console propel:install`. It generates and applies a migration that drops the old index and creates the renamed one.
+
+---
+
 ## [2.0.0] - 2026-12-09
 
 ### Added
